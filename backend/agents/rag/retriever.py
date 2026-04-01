@@ -14,10 +14,24 @@ class ClinicalKnowledgeRetriever:
     """
 
     def __init__(self):
-        self.pc = Pinecone(api_key=settings.PINECONE_API_KEY)
         self.index_name = settings.PINECONE_INDEX_NAME
         self.namespace = settings.PINECONE_NAMESPACE
         self._index = None
+        self._available = False
+        # A key pode vir do .env ou diretamente da variável de ambiente do OS
+        import os
+        api_key = settings.PINECONE_API_KEY or os.environ.get("PINECONE_API_KEY", "")
+        if api_key:
+            try:
+                self.pc = Pinecone(api_key=api_key)
+                self._available = True
+                logger.info("[RAG] Pinecone conectado com sucesso")
+            except Exception as e:
+                logger.warning(f"[RAG] Pinecone não disponível: {e}")
+                self.pc = None
+        else:
+            logger.warning("[RAG] PINECONE_API_KEY não configurada — RAG em modo mock")
+            self.pc = None
 
     @property
     def index(self):
@@ -36,6 +50,9 @@ class ClinicalKnowledgeRetriever:
         Busca semântica por texto usando integrated inference do Pinecone.
         Filtra por tenant_id e opcionalmente por categoria clínica.
         """
+        if not self._available or not self.pc:
+            logger.warning("[RAG] Pinecone não disponível — retornando contexto vazio")
+            return []
         filter_dict: Dict = {}
 
         # Multi-tenancy: documentos globais + específicos do tenant
@@ -101,6 +118,9 @@ class ClinicalKnowledgeRetriever:
         """
         Permite que um hospital/tenant insira seus próprios protocolos na base.
         """
+        if not self._available or not self.pc:
+            logger.error("[RAG] Pinecone não disponível — impossível inserir protocolo")
+            return False
         try:
             self.index.upsert_records(
                 namespace=self.namespace,
