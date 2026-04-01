@@ -1,30 +1,29 @@
 "use client"
 
-import React, { useState, useRef } from 'react'
+import React, { useState, useRef, useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { 
-  Mic, MicOff, Activity, FileText, Share2, Stethoscope, 
-  Send, Beaker, ChevronRight, AlertTriangle, CheckCircle,
-  FlaskConical, BookOpen, Heart, Pill, ArrowRight, Upload
-} from 'lucide-react'
-import { Button } from '@/components/ui/button'
-import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
-import { Textarea } from '@/components/ui/textarea'
-import { Badge } from '@/components/ui/badge'
 
-// ────────────────────────────────────────────
-// Config: URL do backend
-// ────────────────────────────────────────────
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+// ─────────────────────────────────────────────────────
+// Config
+// ─────────────────────────────────────────────────────
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001'
 const DEFAULT_TENANT = 'rede-dor-001'
 
-// ────────────────────────────────────────────
+const DEMO_TRANSCRIPTION =
+  'Paciente do sexo masculino, 52 anos, hipertenso e diabético há 10 anos. ' +
+  'Relata dor de cabeça intensa bilateral há 2 dias, tipo pressão, sem náuseas. ' +
+  'Pressão arterial: 160/100 mmHg. FC 88 bpm, SpO2 97%. ' +
+  'Em uso de losartana 50mg e metformina 850mg. ' +
+  'Exame físico sem alterações neurológicas focais. ' +
+  'Solicitar HbA1c (último 8,2% há 6 meses) e otimizar controle pressórico.'
+
+// ─────────────────────────────────────────────────────
 // Types
-// ────────────────────────────────────────────
+// ─────────────────────────────────────────────────────
 interface ReportOutputs {
-  anamnese_exame_fisico: Record<string, unknown> | null
+  anamnese_exame_fisico: Record<string, unknown> | string | null
   raciocinio_clinico: string | null
-  pedidos_e_encaminhamentos: Record<string, unknown> | null
+  pedidos_e_encaminhamentos: Record<string, unknown> | string | null
   orientacoes_paciente: string | null
   carta_encaminhamento: string | null
 }
@@ -33,64 +32,159 @@ interface APIResponse {
   encounter_id: string
   status: string
   pii_sanitization: Record<string, number>
-  sanitized_text?: string
   key_terms?: string
   rag_context_used?: boolean
   reports?: ReportOutputs
-  outputs?: ReportOutputs
 }
 
+// ─────────────────────────────────────────────────────
+// Tabs config
+// ─────────────────────────────────────────────────────
 const TABS = [
-  { id: 'anamnesis', label: 'Anamnese & Exame', icon: FileText, color: 'primary' },
-  { id: 'reasoning', label: 'Raciocínio (RAG)', icon: BookOpen, color: 'blue' },
-  { id: 'orders', label: 'Pedidos & Exames', icon: FlaskConical, color: 'amber' },
-  { id: 'patient', label: 'Carta ao Paciente', icon: Heart, color: 'emerald' },
-  { id: 'referral', label: 'Encaminhamento', icon: ArrowRight, color: 'violet' },
+  { id: 'anamnesis', label: 'Anamnese', shortLabel: 'Anamnese', color: '#6366f1', bg: 'rgba(99,102,241,0.12)', border: 'rgba(99,102,241,0.3)', icon: '📋' },
+  { id: 'reasoning', label: 'Raciocínio RAG', shortLabel: 'RAG', color: '#06b6d4', bg: 'rgba(6,182,212,0.1)', border: 'rgba(6,182,212,0.25)', icon: '🧠' },
+  { id: 'orders', label: 'Pedidos', shortLabel: 'Pedidos', color: '#f59e0b', bg: 'rgba(245,158,11,0.1)', border: 'rgba(245,158,11,0.25)', icon: '🧪' },
+  { id: 'patient', label: 'Carta Paciente', shortLabel: 'Paciente', color: '#10b981', bg: 'rgba(16,185,129,0.1)', border: 'rgba(16,185,129,0.25)', icon: '💊' },
+  { id: 'referral', label: 'Encaminhamento', shortLabel: 'Encam.', color: '#a855f7', bg: 'rgba(168,85,247,0.1)', border: 'rgba(168,85,247,0.25)', icon: '📤' },
 ]
 
-// ────────────────────────────────────────────
+// ─────────────────────────────────────────────────────
 // Helpers
-// ────────────────────────────────────────────
-function formatJSON(obj: unknown): string {
-  if (!obj) return '—'
-  if (typeof obj === 'string') return obj
-  return JSON.stringify(obj, null, 2)
+// ─────────────────────────────────────────────────────
+function formatOutput(val: unknown): string {
+  if (!val) return ''
+  if (typeof val === 'string') return val
+  if (typeof val === 'object') {
+    const obj = val as Record<string, unknown>
+    if ('resumo_livre' in obj && typeof obj.resumo_livre === 'string') return obj.resumo_livre
+    return Object.entries(obj)
+      .map(([k, v]) => `${k.replace(/_/g, ' ').toUpperCase()}:\n${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`)
+      .join('\n\n')
+  }
+  return String(val)
 }
 
-// ────────────────────────────────────────────
+// ─────────────────────────────────────────────────────
+// Subcomponents
+// ─────────────────────────────────────────────────────
+function WaveVisualizer({ active }: { active: boolean }) {
+  const bars = [1, 2, 3, 4, 5, 4, 3, 2, 1, 2, 3, 4, 5, 4, 3]
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 3, height: 40 }}>
+      {bars.map((h, i) => (
+        <div
+          key={i}
+          className="wave-bar"
+          style={{
+            height: active ? `${h * 6}px` : '4px',
+            animationDelay: `${i * 60}ms`,
+            animationPlayState: active ? 'running' : 'paused',
+            opacity: active ? 1 : 0.3,
+            transition: 'height 0.3s ease',
+          }}
+        />
+      ))}
+    </div>
+  )
+}
+
+function StatBadge({ label, value, color }: { label: string; value: string | number; color: string }) {
+  return (
+    <div style={{
+      display: 'flex', flexDirection: 'column', alignItems: 'center',
+      padding: '10px 16px', borderRadius: 10,
+      background: `${color}15`, border: `1px solid ${color}30`,
+    }}>
+      <span style={{ fontSize: 20, fontWeight: 800, color }}>{value}</span>
+      <span style={{ fontSize: 11, color: '#6b7280', marginTop: 2 }}>{label}</span>
+    </div>
+  )
+}
+
+function EmptyState() {
+  return (
+    <div style={{
+      display: 'flex', flexDirection: 'column', alignItems: 'center',
+      justifyContent: 'center', minHeight: 360, gap: 16, opacity: 0.6,
+    }}>
+      <div className="animate-float" style={{ fontSize: 64 }}>🏥</div>
+      <p style={{ fontSize: 18, fontWeight: 600, color: '#9ca3af' }}>Aguardando consulta</p>
+      <p style={{ fontSize: 13, color: '#6b7280', textAlign: 'center', maxWidth: 300, lineHeight: 1.6 }}>
+        Grave, faça upload ou cole a transcrição da consulta para gerar os relatórios clínicos automaticamente.
+      </p>
+    </div>
+  )
+}
+
+function LoadingSkeleton() {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {[80, 100, 60, 100, 40, 100].map((w, i) => (
+        <div
+          key={i}
+          className="shimmer"
+          style={{
+            height: i === 4 ? 80 : 18,
+            width: `${w}%`,
+            borderRadius: 8,
+            animationDelay: `${i * 0.15}s`,
+          }}
+        />
+      ))}
+      <div style={{
+        marginTop: 24, padding: '10px 20px', borderRadius: 999,
+        background: 'rgba(99,102,241,0.1)', border: '1px solid rgba(99,102,241,0.2)',
+        color: '#818cf8', fontSize: 13, textAlign: 'center',
+      }}>
+        ⚡ Consultando base RAG clínica (Harrison, Merck, CID-10)...
+      </div>
+    </div>
+  )
+}
+
+// ─────────────────────────────────────────────────────
 // Main Component
-// ────────────────────────────────────────────
-export default function MedicalDashboard() {
+// ─────────────────────────────────────────────────────
+export default function VoxFlowDashboard() {
   const [isRecording, setIsRecording] = useState(false)
   const [transcription, setTranscription] = useState('')
   const [isProcessing, setIsProcessing] = useState(false)
   const [activeTab, setActiveTab] = useState('anamnesis')
   const [apiResponse, setApiResponse] = useState<APIResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [tenantId] = useState(DEFAULT_TENANT)
+  const [copied, setCopied] = useState<string | null>(null)
+  const [recordingTime, setRecordingTime] = useState(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-  // ── Simular gravação ──
-  const handleSimulateRecording = () => {
-    setIsRecording(true)
-    setTranscription('')
-    setApiResponse(null)
-    setError(null)
-    setTimeout(() => {
+  // Timer de gravação
+  useEffect(() => {
+    if (isRecording) {
+      timerRef.current = setInterval(() => setRecordingTime(t => t + 1), 1000)
+    } else {
+      if (timerRef.current) clearInterval(timerRef.current)
+      setRecordingTime(0)
+    }
+    return () => { if (timerRef.current) clearInterval(timerRef.current) }
+  }, [isRecording])
+
+  const formatTime = (s: number) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+
+  // Simular gravação com transcrição demo
+  const handleRecord = () => {
+    if (isRecording) {
       setIsRecording(false)
-      setTranscription(
-        'Paciente do sexo masculino, 52 anos, hipertenso e diabético há 10 anos. ' +
-        'Relata dor de cabeça intensa bilateral há 2 dias, tipo pressão, sem náuseas ou vômitos. ' +
-        'Pressão arterial de hoje: 160/100 mmHg. Frequência cardíaca 88 bpm, saturação O2 97%. ' +
-        'Em uso de losartana 50mg e metformina 850mg. Exame físico sem alterações neurológicas focais. ' +
-        'Objetivo: otimizar controle pressórico e checar HbA1c (último foi 8,2% há 6 meses).'
-      )
-    }, 3000)
+      setTranscription(DEMO_TRANSCRIPTION)
+    } else {
+      setIsRecording(true)
+      setApiResponse(null)
+      setError(null)
+    }
   }
 
-  // ── Processar com API real ──
-  const handleProcessAI = async () => {
-    if (!transcription) return
+  // Processar com AI
+  const handleProcess = async () => {
+    if (!transcription.trim()) return
     setIsProcessing(true)
     setError(null)
     setApiResponse(null)
@@ -99,45 +193,33 @@ export default function MedicalDashboard() {
       const res = await fetch(`${API_BASE}/api/v1/report/from-text`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          transcription,
-          tenant_id: tenantId,
-        }),
+        body: JSON.stringify({ transcription, tenant_id: DEFAULT_TENANT }),
       })
-
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail || `Erro ${res.status}`)
+        throw new Error((err as { detail?: string }).detail || `Erro HTTP ${res.status}`)
       }
-
       const data: APIResponse = await res.json()
       setApiResponse(data)
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Erro desconhecido'
-      setError(msg)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro desconhecido')
     } finally {
       setIsProcessing(false)
     }
   }
 
-  // ── Upload de arquivo de áudio ──
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Upload de áudio
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
     setIsProcessing(true)
     setError(null)
-
     try {
       const formData = new FormData()
       formData.append('file', file)
-      formData.append('tenant_id', tenantId)
+      formData.append('tenant_id', DEFAULT_TENANT)
       formData.append('generate_report', 'true')
-
-      const res = await fetch(`${API_BASE}/api/v1/transcribe`, {
-        method: 'POST',
-        body: formData,
-      })
-
+      const res = await fetch(`${API_BASE}/api/v1/transcribe`, { method: 'POST', body: formData })
       if (!res.ok) throw new Error(`Erro ${res.status}`)
       const data = await res.json()
       setTranscription(data.transcription || '')
@@ -149,399 +231,528 @@ export default function MedicalDashboard() {
           reports: data.reports,
         })
       }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Erro no upload'
-      setError(msg)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro no upload')
     } finally {
       setIsProcessing(false)
     }
   }
 
-  // ── Extrair saídas ──
-  const getOutputs = (): ReportOutputs | null => {
-    if (!apiResponse) return null
-    return apiResponse.reports || (apiResponse.outputs ? {
-      anamnese_exame_fisico: apiResponse.outputs.anamnese_exame_fisico,
-      raciocinio_clinico: apiResponse.outputs.raciocinio_clinico,
-      pedidos_e_encaminhamentos: apiResponse.outputs.pedidos_e_encaminhamentos,
-      orientacoes_paciente: apiResponse.outputs.orientacoes_paciente,
-      carta_encaminhamento: apiResponse.outputs.carta_encaminhamento,
-    } : null)
+  // Copiar relatório
+  const handleCopy = (text: string, id: string) => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopied(id)
+      setTimeout(() => setCopied(null), 2000)
+    })
   }
 
-  const outputs = getOutputs()
-  const piiCount = apiResponse ? Object.values(apiResponse.pii_sanitization || {}).reduce((a, b) => a + b, 0) : 0
-
-  const tabColorMap: Record<string, string> = {
-    primary: 'bg-primary text-primary-foreground shadow-primary/20',
-    blue: 'bg-blue-600 text-white shadow-blue-600/20',
-    amber: 'bg-amber-600 text-white shadow-amber-600/20',
-    emerald: 'bg-emerald-600 text-white shadow-emerald-600/20',
-    violet: 'bg-violet-600 text-white shadow-violet-600/20',
-  }
+  const outputs = apiResponse?.reports || null
+  const piiTotal = Object.values(apiResponse?.pii_sanitization || {}).reduce((a, b) => a + b, 0)
+  const currentTab = TABS.find(t => t.id === activeTab)!
+  const currentOutput = outputs ? (() => {
+    switch (activeTab) {
+      case 'anamnesis': return formatOutput(outputs.anamnese_exame_fisico)
+      case 'reasoning': return formatOutput(outputs.raciocinio_clinico)
+      case 'orders': return formatOutput(outputs.pedidos_e_encaminhamentos)
+      case 'patient': return formatOutput(outputs.orientacoes_paciente)
+      case 'referral': return formatOutput(outputs.carta_encaminhamento)
+      default: return ''
+    }
+  })() : ''
 
   return (
-    <div className="container mx-auto px-4 py-8">
-      
-      {/* ── Header ── */}
-      <motion.div
+    <div style={{ minHeight: '100vh', padding: '24px', maxWidth: 1400, margin: '0 auto' }}>
+
+      {/* ── NAVBAR ── */}
+      <motion.nav
         initial={{ opacity: 0, y: -20 }}
         animate={{ opacity: 1, y: 0 }}
-        className="flex flex-wrap justify-between items-center mb-10 gap-4"
+        style={{
+          display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+          marginBottom: 32, padding: '14px 24px',
+          borderRadius: 16, background: 'rgba(15,20,40,0.7)',
+          backdropFilter: 'blur(20px)', border: '1px solid rgba(99,102,241,0.15)',
+        }}
       >
-        <div>
-          <h1 className="text-4xl font-extrabold tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-primary to-blue-400">
-            VoxFlow AI
-          </h1>
-          <p className="text-muted-foreground mt-1 text-lg">Report Factory • RAG Clínico • LGPD</p>
-        </div>
-
-        <div className="flex gap-3 items-center flex-wrap">
-          {/* Status tenant */}
-          <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-500/10 text-emerald-400 text-sm font-medium border border-emerald-500/20">
-            <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-            </span>
-            Tenant: Rede D&apos;Or
-          </div>
-          {/* LGPD badge */}
-          {piiCount > 0 && (
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-amber-500/10 text-amber-400 text-sm border border-amber-500/20">
-              <CheckCircle size={14} />
-              {piiCount} PII(s) mascarados
+        {/* Logo */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div style={{
+            width: 40, height: 40, borderRadius: 10,
+            background: 'linear-gradient(135deg, #6366f1 0%, #06b6d4 100%)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            fontSize: 20, boxShadow: '0 4px 20px rgba(99,102,241,0.4)',
+          }}>⚕️</div>
+          <div>
+            <div style={{ fontWeight: 800, fontSize: 18, letterSpacing: '-0.5px' }}>
+              <span className="gradient-text">VoxFlow</span>
+              <span style={{ color: '#4b5563', fontWeight: 400, fontSize: 14, marginLeft: 6 }}>AI</span>
             </div>
-          )}
-          <div className="h-10 w-10 rounded-full border border-border bg-card flex items-center justify-center">
-            <Stethoscope size={20} className="text-primary" />
+            <div style={{ fontSize: 11, color: '#4b5563', marginTop: -2 }}>Report Factory • RAG Clínico • LGPD</div>
           </div>
         </div>
-      </motion.div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+        {/* Status indicators */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div style={{
+            display: 'flex', alignItems: 'center', gap: 8,
+            padding: '6px 14px', borderRadius: 999,
+            background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.2)',
+            fontSize: 12, color: '#10b981', fontWeight: 600,
+          }}>
+            <span className="status-dot online" />
+            Backend Online
+          </div>
+          <div style={{
+            padding: '6px 14px', borderRadius: 999,
+            background: 'rgba(99,102,241,0.1)', border: '1px solid rgba(99,102,241,0.2)',
+            fontSize: 12, color: '#818cf8', fontWeight: 600,
+          }}>
+            🏥 Rede D&apos;Or
+          </div>
+          {piiTotal > 0 && (
+            <motion.div
+              initial={{ scale: 0.8, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              style={{
+                padding: '6px 14px', borderRadius: 999,
+                background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.2)',
+                fontSize: 12, color: '#f59e0b', fontWeight: 600,
+              }}
+            >
+              🔒 {piiTotal} PII(s) LGPD
+            </motion.div>
+          )}
+        </div>
+      </motion.nav>
 
-        {/* ── COLUNA ESQUERDA: Captura ── */}
+      {/* ── MAIN GRID ── */}
+      <div style={{ display: 'grid', gridTemplateColumns: '420px 1fr', gap: 24 }}>
+
+        {/* ══════════════════════════════════════════════
+            COLUNA ESQUERDA: Captura
+        ══════════════════════════════════════════════ */}
         <motion.div
           initial={{ opacity: 0, x: -30 }}
           animate={{ opacity: 1, x: 0 }}
           transition={{ delay: 0.1 }}
-          className="col-span-1 lg:col-span-5 flex flex-col gap-6"
+          style={{ display: 'flex', flexDirection: 'column', gap: 20 }}
         >
-          <Card className="glass border-primary/20 backdrop-blur-xl relative overflow-hidden">
-            <div className="absolute top-0 right-0 w-32 h-32 bg-primary/10 rounded-full blur-3xl" />
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-xl font-semibold">
-                <Mic className="text-primary" />
+
+          {/* Card: Microfone */}
+          <div className="glass-strong" style={{ borderRadius: 20, padding: '28px 24px' }}>
+            <div style={{ textAlign: 'center', marginBottom: 24 }}>
+              <h2 style={{ fontSize: 15, fontWeight: 700, color: '#9ca3af', letterSpacing: '0.05em', textTransform: 'uppercase' }}>
                 Captura Clínica
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              {/* Botão gravação + upload */}
-              <div className="flex flex-col items-center justify-center py-6 border-2 border-dashed border-border rounded-xl bg-black/20 hover:bg-black/40 transition-colors gap-4">
+              </h2>
+            </div>
+
+            {/* Mic button */}
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 20 }}>
+              <div style={{ position: 'relative' }}>
+                {isRecording && (
+                  <>
+                    {[1, 2, 3].map(i => (
+                      <motion.div
+                        key={i}
+                        animate={{ scale: [1, 1.5 + i * 0.3, 1], opacity: [0.5, 0, 0.5] }}
+                        transition={{ repeat: Infinity, duration: 2, delay: i * 0.4 }}
+                        style={{
+                          position: 'absolute', inset: -i * 14,
+                          borderRadius: '50%', border: '2px solid rgba(239,68,68,0.4)',
+                        }}
+                      />
+                    ))}
+                  </>
+                )}
                 <motion.button
                   whileHover={{ scale: 1.05 }}
                   whileTap={{ scale: 0.95 }}
-                  onClick={handleSimulateRecording}
-                  disabled={isRecording || isProcessing}
-                  className={`h-20 w-20 rounded-full flex items-center justify-center shadow-lg transition-all ${
-                    isRecording
-                      ? 'bg-destructive shadow-destructive/50'
-                      : 'bg-primary hover:bg-primary/90 shadow-primary/30'
-                  }`}
-                >
-                  {isRecording ? <MicOff size={32} className="text-white" /> : <Mic size={32} className="text-white" />}
-                </motion.button>
-
-                <p className="text-xs text-muted-foreground">
-                  {isRecording ? 'Ouvindo...' : 'Clique para simular gravação'}
-                </p>
-
-                <div className="flex items-center gap-2">
-                  <div className="h-px w-12 bg-border" />
-                  <span className="text-xs text-muted-foreground">ou</span>
-                  <div className="h-px w-12 bg-border" />
-                </div>
-
-                <input ref={fileInputRef} type="file" accept="audio/*" className="hidden" onChange={handleFileUpload} />
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={handleRecord}
                   disabled={isProcessing}
-                  className="border-border/50 text-muted-foreground hover:text-foreground"
+                  className={isRecording ? 'mic-recording' : 'glow-primary'}
+                  style={{
+                    width: 96, height: 96, borderRadius: '50%',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    border: 'none', cursor: isProcessing ? 'not-allowed' : 'pointer',
+                    fontSize: 36,
+                    background: isRecording
+                      ? 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)'
+                      : 'linear-gradient(135deg, #6366f1 0%, #06b6d4 100%)',
+                    boxShadow: isRecording
+                      ? '0 8px 32px rgba(239,68,68,0.5)'
+                      : '0 8px 32px rgba(99,102,241,0.4)',
+                    transition: 'all 0.3s ease',
+                  }}
                 >
-                  <Upload size={14} className="mr-2" />
-                  Upload de Áudio (Whisper)
-                </Button>
-
-                <AnimatePresence>
-                  {isRecording && (
-                    <motion.div
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      exit={{ opacity: 0 }}
-                      className="flex items-center gap-2 text-destructive text-sm font-medium"
-                    >
-                      <motion.div
-                        animate={{ scale: [1, 1.3, 1], opacity: [0.5, 1, 0.5] }}
-                        transition={{ repeat: Infinity, duration: 1.2 }}
-                        className="h-3 w-3 rounded-full bg-destructive"
-                      />
-                      Gravando consulta...
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                  {isRecording ? '⏹' : '🎙️'}
+                </motion.button>
               </div>
 
-              {/* Textarea de transcrição */}
-              <div className="mt-5">
-                <label className="text-sm font-medium text-muted-foreground mb-2 block">
-                  Transcrição (edite se necessário):
-                </label>
-                <Textarea
-                  value={transcription}
-                  onChange={(e) => setTranscription(e.target.value)}
-                  placeholder="A transcrição do áudio aparecerá aqui, ou cole seu texto..."
-                  className="min-h-[160px] bg-black/40 border-border/50 focus-visible:ring-primary/50 text-sm"
-                />
+              {/* Wave ou instrução */}
+              <AnimatePresence mode="wait">
+                {isRecording ? (
+                  <motion.div
+                    key="recording"
+                    initial={{ opacity: 0, scale: 0.9 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.9 }}
+                    style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}
+                  >
+                    <WaveVisualizer active={true} />
+                    <div style={{
+                      display: 'flex', alignItems: 'center', gap: 8,
+                      background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.2)',
+                      padding: '6px 16px', borderRadius: 999,
+                    }}>
+                      <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#ef4444' }} className="animate-pulse" />
+                      <span style={{ fontSize: 13, color: '#ef4444', fontWeight: 600 }}>
+                        Gravando • {formatTime(recordingTime)}
+                      </span>
+                    </div>
+                    <p style={{ fontSize: 12, color: '#6b7280' }}>Clique ⏹ para parar e carregar demo</p>
+                  </motion.div>
+                ) : (
+                  <motion.div
+                    key="idle"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    style={{ textAlign: 'center' }}
+                  >
+                    <p style={{ fontSize: 13, color: '#6b7280' }}>Clique para iniciar gravação</p>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {/* Upload */}
+              <div style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 12 }}>
+                <div style={{ flex: 1, height: 1, background: 'rgba(99,102,241,0.15)' }} />
+                <span style={{ fontSize: 11, color: '#4b5563' }}>ou</span>
+                <div style={{ flex: 1, height: 1, background: 'rgba(99,102,241,0.15)' }} />
               </div>
 
-              {/* Erro */}
-              {error && (
-                <div className="mt-3 flex items-start gap-2 p-3 rounded-lg bg-destructive/10 border border-destructive/30 text-destructive text-sm">
-                  <AlertTriangle size={16} className="mt-0.5 shrink-0" />
-                  <span>{error}</span>
-                </div>
-              )}
-
-              {/* Botão processar */}
-              <Button
-                onClick={handleProcessAI}
-                disabled={!transcription || isProcessing}
-                className="w-full mt-4 h-12 text-md font-bold bg-gradient-to-r from-primary to-blue-600 hover:from-primary/90 hover:to-blue-600/90 shadow-xl shadow-primary/20"
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="audio/*"
+                style={{ display: 'none' }}
+                onChange={handleUpload}
+              />
+              <button
+                className="btn-secondary"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isProcessing}
+                style={{ width: '100%' }}
               >
+                <span>📁</span> Upload Áudio (Whisper API)
+              </button>
+            </div>
+          </div>
+
+          {/* Card: Transcrição */}
+          <div className="glass-strong" style={{ borderRadius: 20, padding: '24px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <h3 style={{ fontSize: 13, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                Transcrição
+              </h3>
+              {transcription && (
+                <span style={{ fontSize: 11, color: '#4b5563' }}>
+                  {transcription.length} chars
+                </span>
+              )}
+            </div>
+
+            <textarea
+              value={transcription}
+              onChange={e => setTranscription(e.target.value)}
+              placeholder="Cole o texto da consulta ou grave para transcrevê-la automaticamente..."
+              rows={6}
+              style={{ marginBottom: 16 }}
+            />
+
+            {/* Erro */}
+            <AnimatePresence>
+              {error && (
+                <motion.div
+                  initial={{ opacity: 0, y: -8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -8 }}
+                  style={{
+                    display: 'flex', gap: 8, padding: '10px 14px', borderRadius: 10,
+                    background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.2)',
+                    color: '#ef4444', fontSize: 13, marginBottom: 12,
+                  }}
+                >
+                  ⚠️ {error}
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {/* Botão processar */}
+            <button
+              className="btn-primary"
+              onClick={handleProcess}
+              disabled={!transcription.trim() || isProcessing}
+            >
+              <span>
                 {isProcessing ? (
-                  <span className="flex items-center gap-2">
-                    <Activity className="animate-spin" size={18} /> Gerando relatórios...
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <motion.span
+                      animate={{ rotate: 360 }}
+                      transition={{ repeat: Infinity, duration: 1, ease: 'linear' }}
+                      style={{ display: 'inline-block' }}
+                    >⚙️</motion.span>
+                    Gerando relatórios...
                   </span>
                 ) : (
-                  <span className="flex items-center gap-2">
-                    <Send size={18} /> Iniciar The Report Factory
-                  </span>
+                  '⚡ Iniciar Report Factory'
                 )}
-              </Button>
+              </span>
+            </button>
 
-              {/* Info da resposta */}
-              {apiResponse && (
+            {/* Success info */}
+            <AnimatePresence>
+              {apiResponse && !isProcessing && (
                 <motion.div
-                  initial={{ opacity: 0, y: 10 }}
+                  initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
-                  className="mt-4 p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-sm space-y-1"
+                  exit={{ opacity: 0 }}
+                  style={{
+                    marginTop: 14, padding: '14px 16px', borderRadius: 12,
+                    background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.2)',
+                  }}
                 >
-                  <div className="flex items-center gap-2 text-emerald-400 font-medium">
-                    <CheckCircle size={16} />
-                    Processamento concluído!
+                  <p style={{ fontSize: 13, color: '#10b981', fontWeight: 700, marginBottom: 8 }}>
+                    ✅ {TABS.length} relatórios gerados com sucesso!
+                  </p>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <StatBadge label="PII LGPD" value={piiTotal} color="#f59e0b" />
+                    <StatBadge label="RAG" value={apiResponse.rag_context_used ? '✓' : '—'} color="#06b6d4" />
+                    <StatBadge label="ID" value={apiResponse.encounter_id?.slice(0, 6) + '…'} color="#a855f7" />
                   </div>
                   {apiResponse.key_terms && (
-                    <p className="text-muted-foreground text-xs">
-                      <strong>Termos extraídos:</strong> {apiResponse.key_terms}
+                    <p style={{ fontSize: 11, color: '#4b5563', marginTop: 8, lineHeight: 1.5 }}>
+                      🏷️ <strong style={{ color: '#6b7280' }}>Termos:</strong> {apiResponse.key_terms}
                     </p>
-                  )}
-                  <p className="text-muted-foreground text-xs">
-                    <strong>ID:</strong> {apiResponse.encounter_id?.slice(0, 8)}...
-                  </p>
-                  {apiResponse.rag_context_used && (
-                    <Badge variant="outline" className="text-xs border-blue-500/30 text-blue-400">
-                      RAG Pinecone utilizado
-                    </Badge>
                   )}
                 </motion.div>
               )}
-            </CardContent>
-          </Card>
+            </AnimatePresence>
+          </div>
         </motion.div>
 
-        {/* ── COLUNA DIREITA: Outputs ── */}
+        {/* ══════════════════════════════════════════════
+            COLUNA DIREITA: Relatórios
+        ══════════════════════════════════════════════ */}
         <motion.div
           initial={{ opacity: 0, x: 30 }}
           animate={{ opacity: 1, x: 0 }}
           transition={{ delay: 0.2 }}
-          className="col-span-1 lg:col-span-7"
+          className="glass-strong"
+          style={{ borderRadius: 20, display: 'flex', flexDirection: 'column', minHeight: 640 }}
         >
-          <Card className="h-full glass border-border/40 backdrop-blur-xl">
-            <CardHeader className="border-b border-border/50 pb-4">
-              <div className="flex flex-wrap items-center gap-2">
-                {TABS.map((tab) => {
-                  const Icon = tab.icon
-                  const isActive = activeTab === tab.id
-                  return (
-                    <button
-                      key={tab.id}
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all shadow-lg ${
-                        isActive
-                          ? tabColorMap[tab.color]
-                          : 'text-muted-foreground hover:bg-muted'
-                      }`}
-                    >
-                      <Icon size={13} />
-                      {tab.label}
-                    </button>
-                  )
-                })}
-              </div>
-            </CardHeader>
-
-            <CardContent className="p-6 min-h-[480px]">
-
-              {/* Loading skeleton */}
-              {isProcessing && (
-                <div className="space-y-4">
-                  {[...Array(4)].map((_, i) => (
-                    <motion.div
-                      key={i}
-                      animate={{ opacity: [0.3, 0.7, 0.3] }}
-                      transition={{ repeat: Infinity, duration: 1.5, delay: i * 0.2 }}
-                      className={`${i === 0 ? 'h-8 w-3/4' : i === 3 ? 'h-24 w-full' : 'h-4 w-full'} bg-muted/70 rounded-md`}
+          {/* Header dos outputs */}
+          <div style={{
+            padding: '20px 24px', borderBottom: '1px solid rgba(99,102,241,0.1)',
+            display: 'flex', flexDirection: 'column', gap: 16,
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 style={{ fontSize: 15, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                📄 Relatórios Clínicos
+              </h2>
+              {outputs && (
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {TABS.map(t => (
+                    <div
+                      key={t.id}
+                      title={t.label}
+                      style={{
+                        width: 8, height: 8, borderRadius: '50%',
+                        background: t.color, opacity: 0.7,
+                      }}
                     />
                   ))}
-                  <div className="my-6 flex justify-center">
-                    <div className="px-4 py-2 rounded-full border border-blue-500/20 bg-blue-500/10 text-blue-400 text-xs flex items-center gap-2">
-                      <Activity size={13} className="animate-pulse" />
-                      Consultando Pinecone (Harrison, Merck, CID-10)...
+                </div>
+              )}
+            </div>
+
+            {/* Tabs */}
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {TABS.map(tab => (
+                <button
+                  key={tab.id}
+                  className={`tab-btn ${activeTab === tab.id ? 'active' : ''}`}
+                  onClick={() => setActiveTab(tab.id)}
+                  style={activeTab === tab.id ? {
+                    color: tab.color,
+                    background: tab.bg,
+                    borderColor: tab.border,
+                  } : {}}
+                >
+                  <span>{tab.icon}</span>
+                  <span>{tab.label}</span>
+                  {outputs && (
+                    <span style={{
+                      width: 6, height: 6, borderRadius: '50%',
+                      background: tab.color, opacity: 0.8,
+                    }} />
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Content */}
+          <div style={{ flex: 1, padding: '24px', overflow: 'auto' }}>
+            <AnimatePresence mode="wait">
+              {isProcessing ? (
+                <motion.div key="loading" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+                  <LoadingSkeleton />
+                </motion.div>
+              ) : !outputs ? (
+                <motion.div key="empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+                  <EmptyState />
+                </motion.div>
+              ) : (
+                <motion.div
+                  key={activeTab}
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -12 }}
+                  transition={{ duration: 0.2 }}
+                >
+                  {/* Header do relatório */}
+                  <div style={{
+                    display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                    marginBottom: 20,
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <div style={{
+                        width: 4, height: 24, borderRadius: 2,
+                        background: currentTab.color,
+                        boxShadow: `0 0 12px ${currentTab.color}60`,
+                      }} />
+                      <h3 style={{ fontSize: 17, fontWeight: 700, color: '#e8eaf6' }}>
+                        {currentTab.icon} {currentTab.label}
+                      </h3>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      {currentOutput && (
+                        <button
+                          className="btn-secondary"
+                          style={{ padding: '6px 14px', fontSize: 12 }}
+                          onClick={() => handleCopy(currentOutput, activeTab)}
+                        >
+                          {copied === activeTab ? '✅ Copiado!' : '📋 Copiar'}
+                        </button>
+                      )}
                     </div>
                   </div>
-                </div>
-              )}
 
-              {/* Empty state */}
-              {!isProcessing && !apiResponse && (
-                <div className="h-full min-h-[400px] flex flex-col items-center justify-center text-center text-muted-foreground opacity-60">
-                  <Activity size={60} className="mb-4 text-border" />
-                  <p className="text-xl font-medium">Aguardando Input Clínico</p>
-                  <p className="max-w-sm mt-2 text-sm">
-                    Grave ou cole a transcrição da consulta para gerar todos os relatórios automaticamente.
-                  </p>
-                </div>
-              )}
+                  {/* Conteúdo */}
+                  {currentOutput ? (
+                    <div style={{
+                      background: `${currentTab.bg}`,
+                      border: `1px solid ${currentTab.border}`,
+                      borderRadius: 14, padding: '20px',
+                    }}>
+                      <p style={{
+                        fontSize: 14, lineHeight: 1.8, color: '#d1d5db',
+                        whiteSpace: 'pre-wrap', fontFamily: 'Inter, sans-serif',
+                      }}>
+                        {currentOutput}
+                      </p>
 
-              {/* Outputs reais */}
-              {!isProcessing && outputs && (
-                <motion.div
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  className="space-y-4"
-                >
-                  {/* ANAMNESE */}
-                  {activeTab === 'anamnesis' && (
-                    <div>
-                      <h3 className="text-lg font-bold mb-4 flex items-center border-l-4 border-primary pl-3">
-                        Anamnese e Exame Físico
-                      </h3>
-                      <div className="bg-black/30 p-5 rounded-xl border border-white/5 space-y-3">
-                        {outputs.anamnese_exame_fisico ? (
-                          typeof outputs.anamnese_exame_fisico === 'object' && !('resumo_livre' in outputs.anamnese_exame_fisico) ? (
-                            Object.entries(outputs.anamnese_exame_fisico).map(([key, val]) => (
-                              <div key={key}>
-                                <p className="text-xs text-muted-foreground uppercase tracking-wide mb-1">
-                                  {key.replace(/_/g, ' ')}
-                                </p>
-                                <p className="text-sm text-white/80 leading-relaxed">
-                                  {typeof val === 'string' ? val : JSON.stringify(val)}
-                                </p>
-                              </div>
-                            ))
-                          ) : (
-                            <pre className="text-sm text-white/80 whitespace-pre-wrap font-mono text-xs">
-                              {formatJSON(outputs.anamnese_exame_fisico)}
-                            </pre>
-                          )
-                        ) : (
-                          <p className="text-muted-foreground text-sm italic">Processando...</p>
-                        )}
-                      </div>
+                      {/* Mock indicator para modo sem API key */}
+                      {currentOutput.includes('[MOCK') && (
+                        <div style={{
+                          marginTop: 16, padding: '10px 14px', borderRadius: 8,
+                          background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.2)',
+                          fontSize: 12, color: '#f59e0b',
+                        }}>
+                          ℹ️ Modo demo (configure <code style={{ background: 'rgba(0,0,0,0.3)', padding: '1px 6px', borderRadius: 4 }}>OPENAI_API_KEY</code> no <code style={{ background: 'rgba(0,0,0,0.3)', padding: '1px 6px', borderRadius: 4 }}>.env</code> para relatórios reais com IA)
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{
+                      padding: '32px', textAlign: 'center',
+                      background: 'rgba(0,0,0,0.2)', borderRadius: 14,
+                      color: '#4b5563', fontSize: 14,
+                    }}>
+                      — Sem conteúdo para este relatório —
                     </div>
                   )}
 
-                  {/* RACIOCÍNIO */}
-                  {activeTab === 'reasoning' && (
-                    <div>
-                      <h3 className="text-lg font-bold mb-4 flex items-center border-l-4 border-blue-500 pl-3">
-                        Raciocínio Diagnóstico (Powered by RAG)
-                      </h3>
-                      <div className="bg-blue-950/20 p-5 rounded-xl border border-blue-500/20">
-                        {outputs.raciocinio_clinico ? (
-                          <p className="text-sm text-white/80 leading-relaxed whitespace-pre-wrap">
-                            {outputs.raciocinio_clinico}
-                          </p>
-                        ) : (
-                          <p className="text-muted-foreground text-sm italic">Nenhum raciocínio gerado.</p>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* PEDIDOS */}
-                  {activeTab === 'orders' && (
-                    <div>
-                      <h3 className="text-lg font-bold mb-4 flex items-center border-l-4 border-amber-500 pl-3">
-                        Pedidos de Exames e Encaminhamentos
-                      </h3>
-                      <div className="bg-amber-950/10 p-5 rounded-xl border border-amber-500/20 space-y-4">
-                        {outputs.pedidos_e_encaminhamentos ? (
-                          <pre className="text-sm text-white/80 whitespace-pre-wrap font-mono text-xs">
-                            {formatJSON(outputs.pedidos_e_encaminhamentos)}
-                          </pre>
-                        ) : (
-                          <p className="text-muted-foreground text-sm italic">Nenhum pedido gerado.</p>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* ORIENTAÇÕES PACIENTE */}
-                  {activeTab === 'patient' && (
-                    <div>
-                      <h3 className="text-lg font-bold mb-4 flex items-center border-l-4 border-emerald-500 pl-3">
-                        Orientações ao Paciente
-                      </h3>
-                      <div className="bg-emerald-950/10 p-5 rounded-xl border border-emerald-500/20">
-                        {outputs.orientacoes_paciente ? (
-                          <p className="text-sm text-white/80 leading-relaxed whitespace-pre-wrap italic">
-                            {outputs.orientacoes_paciente}
-                          </p>
-                        ) : (
-                          <p className="text-muted-foreground text-sm italic">Nenhuma orientação gerada.</p>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* CARTA */}
-                  {activeTab === 'referral' && (
-                    <div>
-                      <h3 className="text-lg font-bold mb-4 flex items-center border-l-4 border-violet-500 pl-3">
-                        Carta de Encaminhamento
-                      </h3>
-                      <div className="bg-violet-950/10 p-5 rounded-xl border border-violet-500/20">
-                        {outputs.carta_encaminhamento ? (
-                          <p className="text-sm text-white/80 leading-relaxed whitespace-pre-wrap">
-                            {outputs.carta_encaminhamento}
-                          </p>
-                        ) : (
-                          <p className="text-muted-foreground text-sm italic">Nenhum encaminhamento detectado.</p>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
+                  {/* Navegação entre abas */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 20, gap: 12 }}>
+                    {TABS.findIndex(t => t.id === activeTab) > 0 && (
+                      <button
+                        className="btn-secondary"
+                        style={{ flex: 1 }}
+                        onClick={() => setActiveTab(TABS[TABS.findIndex(t => t.id === activeTab) - 1].id)}
+                      >
+                        ← {TABS[TABS.findIndex(t => t.id === activeTab) - 1].label}
+                      </button>
+                    )}
+                    {TABS.findIndex(t => t.id === activeTab) < TABS.length - 1 && (
+                      <button
+                        className="btn-secondary"
+                        style={{ flex: 1, marginLeft: 'auto' }}
+                        onClick={() => setActiveTab(TABS[TABS.findIndex(t => t.id === activeTab) + 1].id)}
+                      >
+                        {TABS[TABS.findIndex(t => t.id === activeTab) + 1].label} →
+                      </button>
+                    )}
+                  </div>
                 </motion.div>
               )}
+            </AnimatePresence>
+          </div>
 
-            </CardContent>
-          </Card>
+          {/* Footer com stats */}
+          {outputs && (
+            <div style={{
+              padding: '14px 24px', borderTop: '1px solid rgba(99,102,241,0.1)',
+              display: 'flex', gap: 16, alignItems: 'center',
+            }}>
+              <span style={{ fontSize: 12, color: '#4b5563' }}>
+                ID: <span style={{ color: '#6b7280', fontFamily: 'monospace' }}>{apiResponse?.encounter_id?.slice(0, 12)}…</span>
+              </span>
+              <span style={{ fontSize: 12, color: '#4b5563' }}>•</span>
+              <span style={{ fontSize: 12, color: '#4b5563' }}>
+                {TABS.length} relatórios • LangGraph One-to-Many
+              </span>
+              {apiResponse?.rag_context_used && (
+                <>
+                  <span style={{ fontSize: 12, color: '#4b5563' }}>•</span>
+                  <span style={{ fontSize: 12, color: '#06b6d4' }}>⚡ RAG Pinecone</span>
+                </>
+              )}
+            </div>
+          )}
         </motion.div>
       </div>
+
+      {/* ── RODAPÉ ── */}
+      <motion.footer
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        transition={{ delay: 0.5 }}
+        style={{
+          marginTop: 32, textAlign: 'center',
+          fontSize: 12, color: '#374151',
+          display: 'flex', justifyContent: 'center', gap: 16,
+        }}
+      >
+        <span>VoxFlow AI v1.0</span>
+        <span>•</span>
+        <span>FastAPI + LangGraph + Pinecone</span>
+        <span>•</span>
+        <span>🔒 LGPD Compliant</span>
+        <span>•</span>
+        <span>RAG: Harrison, Merck, CID-10</span>
+      </motion.footer>
     </div>
   )
 }
