@@ -1,9 +1,10 @@
 import logging
-from typing import Dict, Any, Optional, List
+import json
+import asyncio
+from typing import Dict, Any, Optional, List, TypedDict
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, START, END
-from typing import TypedDict
 
 from agents.tools.pii_sanitizer import PIISanitizer
 from agents.rag.retriever import ClinicalKnowledgeRetriever
@@ -20,53 +21,51 @@ class ReportState(TypedDict):
     transcription: str
     tenant_id: str
     patient_info: Dict[str, Any]
+    user_role: str
 
     # Intermediários
     sanitized_transcription: str
     pii_metrics: Dict[str, int]
     retrieved_knowledge: str
     key_terms: str
+    templates: List[Dict[str, Any]]  # [{"name": "...", "prompt_template": "..."}]
 
-    # Outputs (One-to-Many)
-    anamnesis_and_exam: Dict[str, Any]
-    clinical_reasoning: str
-    orders_and_referrals: Dict[str, Any]
-    patient_orientations: str
-    referral_letter: str
-    differential_diagnoses: List[str]
+    # Outputs
+    generated_reports: Dict[str, Any]
 
 
 # ============================================================
-# Fábrica de Relatórios
+# Fábrica Dinâmica de Relatórios
 # ============================================================
 class ReportFactoryGraph:
     """
-    Orquestrador LangGraph com fluxo One-to-Many:
-    Transcrição → Sanitização PII → RAG → 5 saídas paralelas
+    Orquestrador LangGraph com fluxo dinâmico One-to-Many:
+    Transcrição → Sanitização → RAG → Geração Paralela Dinâmica (via async gather)
     """
 
     def __init__(self):
-        has_key = bool(settings.OPENAI_API_KEY)
+        self.has_key = bool(settings.OPENAI_API_KEY)
         self.llm = ChatOpenAI(
             temperature=0.3,
-            model="gpt-4o-mini",  # mais rápido/barato; trocar para gpt-4o em produção
+            model="gpt-4o-mini",
             openai_api_key=settings.OPENAI_API_KEY or "dummy-key",
-        ) if has_key else None
+        ) if self.has_key else None
         self.retriever = ClinicalKnowledgeRetriever()
-        self._use_mock = not has_key
+        self._use_mock = not self.has_key
 
-    def _call_llm(self, system: str, user: str = "") -> str:
-        """Wrapper seguro com fallback para mock."""
+    async def _acall_llm(self, system: str, user: str = "") -> str:
+        """Wrapper async com fallback mock"""
         if self._use_mock or self.llm is None:
-            return f"[MOCK — configure OPENAI_API_KEY para resposta real]\n\nPrompt enviado:\n{system[:200]}..."
+            await asyncio.sleep(1) # simulate latency
+            return f"[MOCK — configure OPENAI_API_KEY]\nPrompt: {system[:150]}..."
         try:
             messages = [SystemMessage(content=system)]
             if user:
                 messages.append(HumanMessage(content=user))
-            response = self.llm.invoke(messages)
+            response = await self.llm.ainvoke(messages)
             return response.content
         except Exception as e:
-            logger.error(f"Erro LLM: {e}")
+            logger.error(f"Erro LLM async: {e}")
             return f"[ERRO LLM: {str(e)}]"
 
     # ---- Nó 1: Sanitização PII ----
@@ -77,18 +76,18 @@ class ReportFactoryGraph:
         return {"sanitized_transcription": sanitized, "pii_metrics": metrics}
 
     # ---- Nó 2: Extração de Termos-Chave ----
-    def extract_terms_node(self, state: ReportState) -> Dict:
+    async def extract_terms_node(self, state: ReportState) -> Dict:
         text = state["sanitized_transcription"]
         system = (
             "Você é um assistente médico especializado. "
             "Extraia de 3 a 5 termos clínicos chaves (diagnósticos, sintomas ou condições) "
-            "do texto abaixo, separados por vírgula. Responda APENAS com os termos, sem explicações.\n\n"
+            "do texto abaixo, separados por vírgula. Responda APENAS com os termos.\n\n"
             f"Transcrição: {text}"
         )
-        terms = self._call_llm(system) if not self._use_mock else "hipertensão, diabetes, cefaleia"
+        terms = await self._acall_llm(system) if not self._use_mock else "hipertensão, diabetes, cefaleia"
         return {"key_terms": terms}
 
-    # ---- Nó 3: Busca RAG ----
+    # ---- Nó 3: Busca RAG (Pode ser síncrono, Pinecone cliente padrão bloqueia, mas ok para proof) ----
     def retrieve_rag_node(self, state: ReportState) -> Dict:
         terms = state.get("key_terms", "")
         tenant_id = state.get("tenant_id")
@@ -100,103 +99,44 @@ class ReportFactoryGraph:
         context = self.retriever.format_for_prompt(docs)
         return {"retrieved_knowledge": context}
 
-    # ---- Nó 4A: Anamnese e Exame Físico ----
-    def generate_anamnesis_node(self, state: ReportState) -> Dict:
-        text = state["sanitized_transcription"]
-        system = f"""Você é um médico especialista clínico. Com base na transcrição da consulta abaixo,
-gere uma anamnese estruturada e concisa no formato JSON com os campos:
-- queixa_principal
-- historia_doenca_atual
-- antecedentes_pessoais
-- medicacoes_em_uso
-- exame_fisico (achados relevantes)
-- hipoteses_diagnosticas_iniciais
-
-Responda APENAS com JSON válido, sem markdown.
-
-TRANSCRIÇÃO:
-{text}"""
-        response = self._call_llm(system)
-
-        # Tenta parsear JSON, senão retorna como texto
-        import json
-        try:
-            parsed = json.loads(response)
-        except Exception:
-            parsed = {"resumo_livre": response}
-
-        return {"anamnesis_and_exam": parsed}
-
-    # ---- Nó 4B: Raciocínio Clínico + Condutas ----
-    def generate_reasoning_node(self, state: ReportState) -> Dict:
+    # ---- Nó 4: Geração Multi-Prompt Dinâmica ----
+    async def generate_dynamic_reports_node(self, state: ReportState) -> Dict:
         text = state["sanitized_transcription"]
         context = state.get("retrieved_knowledge", "")
+        templates = state.get("templates", [])
 
-        system = f"""Você é um médico clínico experiente. Com base nas diretrizes clínicas abaixo e na consulta transcrita,
-forneça um raciocínio clínico detalhado incluindo:
-1. Análise do caso
-2. Diagnóstico mais provável e diferenciais
-3. Condutas recomendadas baseadas em evidências
-4. Monitoramento e seguimento
+        if not templates:
+            return {"generated_reports": {"Aviso": "Nenhum template encontrado para o cargo/profissão."}}
 
-DIRETRIZES CLÍNICAS RECUPERADAS:
-{context}
+        async def _generate_one(tpl: Dict) -> tuple[str, str]:
+            # Substitui as variáveis no prompt
+            prompt = tpl["prompt_template"]
+            prompt = prompt.replace("{transcription}", text)
+            prompt = prompt.replace("{rag_context}", context)
+            
+            resp = await self._acall_llm(prompt)
+            # Tentar parse JSON caso a saida solicitada seja JSON
+            try:
+                parsed = json.loads(resp)
+                return tpl["name"], parsed
+            except Exception:
+                return tpl["name"], resp
 
-CONSULTA:
-{text}"""
-        response = self._call_llm(system)
-        return {"clinical_reasoning": response}
+        # Paraleliza as chamadas ao LLM para todos os templates do usuario
+        tasks = [_generate_one(tpl) for tpl in templates]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    # ---- Nó 4C: Pedidos de Exame e Encaminhamentos ----
-    def generate_orders_node(self, state: ReportState) -> Dict:
-        text = state["sanitized_transcription"]
-        system = f"""Você é um médico assistente. Com base na consulta abaixo, liste:
-1. Exames laboratoriais solicitados (com justificativa breve)
-2. Exames de imagem solicitados (com justificativa breve)
-3. Encaminhamentos para especialistas mencionados
+        reports = {}
+        for idx, res in enumerate(results):
+            if isinstance(res, Exception):
+                logger.error(f"Erro em template {templates[idx]['name']}: {res}")
+                reports[templates[idx]["name"]] = f"[ERRO]: {str(res)}"
+            else:
+                key, val = res
+                reports[key] = val
 
-Responda em JSON com campos: exames_laboratoriais (array), exames_imagem (array), encaminhamentos (array).
-Cada item deve ter: nome e justificativa.
+        return {"generated_reports": reports}
 
-Responda APENAS com JSON válido.
-
-CONSULTA:
-{text}"""
-        response = self._call_llm(system)
-
-        import json
-        try:
-            parsed = json.loads(response)
-        except Exception:
-            parsed = {"pedidos_livres": response}
-
-        return {"orders_and_referrals": parsed}
-
-    # ---- Nó 4D: Orientações ao Paciente ----
-    def generate_orientations_node(self, state: ReportState) -> Dict:
-        text = state["sanitized_transcription"]
-        system = f"""Você é um médico cuidadoso e empático. Com base na consulta abaixo,
-escreva uma carta de orientação para o paciente em linguagem simples e acolhedora.
-Inclua: diagnóstico em linguagem acessível, cuidados em casa, medicamentos (se mencionados),
-sinais de alerta para buscar emergência e data estimada de retorno.
-
-CONSULTA:
-{text}"""
-        response = self._call_llm(system)
-        return {"patient_orientations": response}
-
-    # ---- Nó 4E: Carta de Encaminhamento ----
-    def generate_referral_letter_node(self, state: ReportState) -> Dict:
-        text = state["sanitized_transcription"]
-        system = f"""Você é um médico redigindo uma carta de encaminhamento formal para outro especialista.
-Com base na consulta abaixo, identifique se há menção a outro profissional e redija
-uma carta profissional, objetiva e cordial incluindo: resumo do caso, hipótese diagnóstica,
-exames realizados e motivo do encaminhamento. Se não houver encaminhamento mencionado, diga "N/A".
-
-CONSULTA:
-{text}"""
-        response = self._call_llm(system)
-        return {"referral_letter": response}
 
     # ============================================================
     # Construção do Grafo LangGraph
@@ -204,55 +144,34 @@ CONSULTA:
     def build_graph(self):
         builder = StateGraph(ReportState)
 
-        # Nós sequenciais
         builder.add_node("PII_Sanitization", self.pii_scrubber_node)
         builder.add_node("Term_Extraction", self.extract_terms_node)
         builder.add_node("RAG_Search", self.retrieve_rag_node)
+        builder.add_node("Dynamic_Generation", self.generate_dynamic_reports_node)
 
-        # Nós paralelos (One-to-Many)
-        builder.add_node("Anamnesis", self.generate_anamnesis_node)
-        builder.add_node("Clinical_Reasoning", self.generate_reasoning_node)
-        builder.add_node("Orders_Referrals", self.generate_orders_node)
-        builder.add_node("Patient_Orientations", self.generate_orientations_node)
-        builder.add_node("Referral_Letter", self.generate_referral_letter_node)
-
-        # Fluxo sequencial
         builder.add_edge(START, "PII_Sanitization")
         builder.add_edge("PII_Sanitization", "Term_Extraction")
         builder.add_edge("Term_Extraction", "RAG_Search")
-
-        # Fan-out paralelo a partir do RAG
-        builder.add_edge("RAG_Search", "Anamnesis")
-        builder.add_edge("RAG_Search", "Clinical_Reasoning")
-        builder.add_edge("RAG_Search", "Orders_Referrals")
-        builder.add_edge("RAG_Search", "Patient_Orientations")
-        builder.add_edge("RAG_Search", "Referral_Letter")
-
-        # Todos convergem para END
-        builder.add_edge("Anamnesis", END)
-        builder.add_edge("Clinical_Reasoning", END)
-        builder.add_edge("Orders_Referrals", END)
-        builder.add_edge("Patient_Orientations", END)
-        builder.add_edge("Referral_Letter", END)
+        builder.add_edge("RAG_Search", "Dynamic_Generation")
+        builder.add_edge("Dynamic_Generation", END)
 
         return builder.compile()
 
-    def process(self, transcription: str, tenant_id: str, patient_info: Dict = None) -> Dict:
-        """Interface simplificada para processar uma transcrição."""
+    async def aprocess(self, transcription: str, tenant_id: str, user_role: str, templates: List[Dict], patient_info: Dict = None) -> Dict:
+        """Interface async para processar transcrição dinamicamente."""
         graph = self.build_graph()
         initial_state = {
             "transcription": transcription,
             "tenant_id": tenant_id,
             "patient_info": patient_info or {},
+            "user_role": user_role,
             "sanitized_transcription": "",
             "pii_metrics": {},
             "retrieved_knowledge": "",
             "key_terms": "",
-            "anamnesis_and_exam": {},
-            "clinical_reasoning": "",
-            "orders_and_referrals": {},
-            "patient_orientations": "",
-            "referral_letter": "",
-            "differential_diagnoses": [],
+            "templates": templates,
+            "generated_reports": {},
         }
-        return graph.invoke(initial_state)
+        # invoke ou ainvoke para modo async
+        result = await graph.ainvoke(initial_state)
+        return result

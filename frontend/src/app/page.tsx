@@ -8,45 +8,19 @@ import { motion, AnimatePresence } from 'framer-motion'
 // ─────────────────────────────────────────────────────
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001'
 const DEFAULT_TENANT = 'rede-dor-001'
-
-const DEMO_TRANSCRIPTION =
-  'Paciente do sexo masculino, 52 anos, hipertenso e diabético há 10 anos. ' +
-  'Relata dor de cabeça intensa bilateral há 2 dias, tipo pressão, sem náuseas. ' +
-  'Pressão arterial: 160/100 mmHg. FC 88 bpm, SpO2 97%. ' +
-  'Em uso de losartana 50mg e metformina 850mg. ' +
-  'Exame físico sem alterações neurológicas focais. ' +
-  'Solicitar HbA1c (último 8,2% há 6 meses) e otimizar controle pressórico.'
+const DEFAULT_ROLE = 'doctor' // Test
 
 // ─────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────
-interface ReportOutputs {
-  anamnese_exame_fisico: Record<string, unknown> | string | null
-  raciocinio_clinico: string | null
-  pedidos_e_encaminhamentos: Record<string, unknown> | string | null
-  orientacoes_paciente: string | null
-  carta_encaminhamento: string | null
-}
-
 interface APIResponse {
   encounter_id: string
   status: string
   pii_sanitization: Record<string, number>
   key_terms?: string
   rag_context_used?: boolean
-  reports?: ReportOutputs
+  reports?: Record<string, any>
 }
-
-// ─────────────────────────────────────────────────────
-// Tabs config
-// ─────────────────────────────────────────────────────
-const TABS = [
-  { id: 'anamnesis', label: 'Anamnese', shortLabel: 'Anamnese', color: '#6366f1', bg: 'rgba(99,102,241,0.12)', border: 'rgba(99,102,241,0.3)', icon: '📋' },
-  { id: 'reasoning', label: 'Raciocínio RAG', shortLabel: 'RAG', color: '#06b6d4', bg: 'rgba(6,182,212,0.1)', border: 'rgba(6,182,212,0.25)', icon: '🧠' },
-  { id: 'orders', label: 'Pedidos', shortLabel: 'Pedidos', color: '#f59e0b', bg: 'rgba(245,158,11,0.1)', border: 'rgba(245,158,11,0.25)', icon: '🧪' },
-  { id: 'patient', label: 'Carta Paciente', shortLabel: 'Paciente', color: '#10b981', bg: 'rgba(16,185,129,0.1)', border: 'rgba(16,185,129,0.25)', icon: '💊' },
-  { id: 'referral', label: 'Encaminhamento', shortLabel: 'Encam.', color: '#a855f7', bg: 'rgba(168,85,247,0.1)', border: 'rgba(168,85,247,0.25)', icon: '📤' },
-]
 
 // ─────────────────────────────────────────────────────
 // Helpers
@@ -62,6 +36,17 @@ function formatOutput(val: unknown): string {
       .join('\n\n')
   }
   return String(val)
+}
+
+function getTabColor(index: number) {
+  const colors = [
+    { color: '#6366f1', bg: 'rgba(99,102,241,0.12)', border: 'rgba(99,102,241,0.3)', icon: '📋' },
+    { color: '#06b6d4', bg: 'rgba(6,182,212,0.1)', border: 'rgba(6,182,212,0.25)', icon: '🧠' },
+    { color: '#f59e0b', bg: 'rgba(245,158,11,0.1)', border: 'rgba(245,158,11,0.25)', icon: '🧪' },
+    { color: '#10b981', bg: 'rgba(16,185,129,0.1)', border: 'rgba(16,185,129,0.25)', icon: '💊' },
+    { color: '#a855f7', bg: 'rgba(168,85,247,0.1)', border: 'rgba(168,85,247,0.25)', icon: '📤' },
+  ];
+  return colors[index % colors.length];
 }
 
 // ─────────────────────────────────────────────────────
@@ -149,13 +134,16 @@ export default function VoxFlowDashboard() {
   const [isRecording, setIsRecording] = useState(false)
   const [transcription, setTranscription] = useState('')
   const [isProcessing, setIsProcessing] = useState(false)
-  const [activeTab, setActiveTab] = useState('anamnesis')
+  const [activeTab, setActiveTab] = useState<string | null>(null)
   const [apiResponse, setApiResponse] = useState<APIResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState<string | null>(null)
   const [recordingTime, setRecordingTime] = useState(0)
+  
   const fileInputRef = useRef<HTMLInputElement>(null)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const audioChunksRef = useRef<BlobPart[]>([])
 
   // Timer de gravação
   useEffect(() => {
@@ -170,15 +158,39 @@ export default function VoxFlowDashboard() {
 
   const formatTime = (s: number) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
 
-  // Simular gravação com transcrição demo
-  const handleRecord = () => {
-    if (isRecording) {
+  // Gravação Real via MediaRecorder API
+  const handleRecord = async () => {
+    if (isRecording && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
       setIsRecording(false)
-      setTranscription(DEMO_TRANSCRIPTION)
     } else {
-      setIsRecording(true)
-      setApiResponse(null)
-      setError(null)
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const mediaRecorder = new MediaRecorder(stream);
+        mediaRecorderRef.current = mediaRecorder;
+        audioChunksRef.current = [];
+        
+        mediaRecorder.ondataavailable = (event) => {
+          if (event.data.size > 0) {
+            audioChunksRef.current.push(event.data);
+          }
+        };
+
+        mediaRecorder.onstop = async () => {
+          const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+          stream.getTracks().forEach(track => track.stop());
+          await uploadAudioBlob(audioBlob, "recording.webm");
+        };
+
+        mediaRecorder.start();
+        setIsRecording(true)
+        setApiResponse(null)
+        setError(null)
+        setTranscription('')
+      } catch (err) {
+        console.error("Erro ao acessar microfone", err);
+        setError("Erro ao acessar microfone. Verifique as permissões do seu navegador.");
+      }
     }
   }
 
@@ -208,20 +220,20 @@ export default function VoxFlowDashboard() {
     }
   }
 
-  // Upload de áudio
-  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
+  const uploadAudioBlob = async (blob: Blob, filename: string) => {
     setIsProcessing(true)
     setError(null)
     try {
       const formData = new FormData()
-      formData.append('file', file)
+      formData.append('file', blob, filename)
       formData.append('tenant_id', DEFAULT_TENANT)
+      formData.append('user_role', DEFAULT_ROLE)
       formData.append('generate_report', 'true')
+      
       const res = await fetch(`${API_BASE}/api/v1/transcribe`, { method: 'POST', body: formData })
-      if (!res.ok) throw new Error(`Erro ${res.status}`)
+      if (!res.ok) throw new Error(`Erro na API (${res.status})`)
       const data = await res.json()
+      
       setTranscription(data.transcription || '')
       if (data.reports) {
         setApiResponse({
@@ -230,12 +242,21 @@ export default function VoxFlowDashboard() {
           pii_sanitization: data.pii_metrics || {},
           reports: data.reports,
         })
+        const firstKey = Object.keys(data.reports)[0]
+        if (firstKey) setActiveTab(firstKey)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro no upload')
+      setError(err instanceof Error ? err.message : 'Erro ao processar gravação/upload')
     } finally {
       setIsProcessing(false)
     }
+  }
+
+  // Upload de áudio
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    await uploadAudioBlob(file, file.name);
   }
 
   // Copiar relatório
@@ -248,17 +269,20 @@ export default function VoxFlowDashboard() {
 
   const outputs = apiResponse?.reports || null
   const piiTotal = Object.values(apiResponse?.pii_sanitization || {}).reduce((a, b) => a + b, 0)
-  const currentTab = TABS.find(t => t.id === activeTab)!
-  const currentOutput = outputs ? (() => {
-    switch (activeTab) {
-      case 'anamnesis': return formatOutput(outputs.anamnese_exame_fisico)
-      case 'reasoning': return formatOutput(outputs.raciocinio_clinico)
-      case 'orders': return formatOutput(outputs.pedidos_e_encaminhamentos)
-      case 'patient': return formatOutput(outputs.orientacoes_paciente)
-      case 'referral': return formatOutput(outputs.carta_encaminhamento)
-      default: return ''
+  
+  // Create dynamic tabs based on outputs keys
+  const dynamicTabs = outputs ? Object.keys(outputs).map((key, index) => {
+    const styling = getTabColor(index)
+    return {
+      id: key,
+      label: key.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()),
+      shortLabel: key,
+      ...styling
     }
-  })() : ''
+  }) : []
+
+  const currentTab = dynamicTabs.find(t => t.id === activeTab) || dynamicTabs[0]
+  const currentOutput = (outputs && activeTab && outputs[activeTab]) ? formatOutput(outputs[activeTab]) : ''
 
   return (
     <div style={{ minHeight: '100vh', padding: '24px', maxWidth: 1400, margin: '0 auto' }}>
@@ -523,7 +547,7 @@ export default function VoxFlowDashboard() {
                   }}
                 >
                   <p style={{ fontSize: 13, color: '#10b981', fontWeight: 700, marginBottom: 8 }}>
-                    ✅ {TABS.length} relatórios gerados com sucesso!
+                    ✅ {dynamicTabs.length} relatórios gerados com sucesso!
                   </p>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <StatBadge label="PII LGPD" value={piiTotal} color="#f59e0b" />
@@ -562,7 +586,7 @@ export default function VoxFlowDashboard() {
               </h2>
               {outputs && (
                 <div style={{ display: 'flex', gap: 6 }}>
-                  {TABS.map(t => (
+                  {dynamicTabs.map(t => (
                     <div
                       key={t.id}
                       title={t.label}
@@ -578,7 +602,7 @@ export default function VoxFlowDashboard() {
 
             {/* Tabs */}
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              {TABS.map(tab => (
+              {dynamicTabs.map(tab => (
                 <button
                   key={tab.id}
                   className={`tab-btn ${activeTab === tab.id ? 'active' : ''}`}
@@ -686,22 +710,22 @@ export default function VoxFlowDashboard() {
 
                   {/* Navegação entre abas */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 20, gap: 12 }}>
-                    {TABS.findIndex(t => t.id === activeTab) > 0 && (
+                    {dynamicTabs.findIndex(t => t.id === activeTab) > 0 && (
                       <button
                         className="btn-secondary"
                         style={{ flex: 1 }}
-                        onClick={() => setActiveTab(TABS[TABS.findIndex(t => t.id === activeTab) - 1].id)}
+                        onClick={() => setActiveTab(dynamicTabs[dynamicTabs.findIndex(t => t.id === activeTab) - 1].id)}
                       >
-                        ← {TABS[TABS.findIndex(t => t.id === activeTab) - 1].label}
+                        ← {dynamicTabs[dynamicTabs.findIndex(t => t.id === activeTab) - 1].label}
                       </button>
                     )}
-                    {TABS.findIndex(t => t.id === activeTab) < TABS.length - 1 && (
+                    {dynamicTabs.findIndex(t => t.id === activeTab) < dynamicTabs.length - 1 && (
                       <button
                         className="btn-secondary"
                         style={{ flex: 1, marginLeft: 'auto' }}
-                        onClick={() => setActiveTab(TABS[TABS.findIndex(t => t.id === activeTab) + 1].id)}
+                        onClick={() => setActiveTab(dynamicTabs[dynamicTabs.findIndex(t => t.id === activeTab) + 1].id)}
                       >
-                        {TABS[TABS.findIndex(t => t.id === activeTab) + 1].label} →
+                        {dynamicTabs[dynamicTabs.findIndex(t => t.id === activeTab) + 1].label} →
                       </button>
                     )}
                   </div>
@@ -721,7 +745,7 @@ export default function VoxFlowDashboard() {
               </span>
               <span style={{ fontSize: 12, color: '#4b5563' }}>•</span>
               <span style={{ fontSize: 12, color: '#4b5563' }}>
-                {TABS.length} relatórios • LangGraph One-to-Many
+                {dynamicTabs.length} relatórios • LangGraph One-to-Many
               </span>
               {apiResponse?.rag_context_used && (
                 <>

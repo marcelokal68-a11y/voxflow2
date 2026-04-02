@@ -11,12 +11,19 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Form, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+import httpx
 
 from core.config import settings
 from agents.tools.transcriber import AudioTranscriber
 from agents.tools.pii_sanitizer import PIISanitizer
 from agents.report_factory import ReportFactoryGraph
 from agents.rag.retriever import ClinicalKnowledgeRetriever
+from db.session import get_db
+from db.models import ReportTemplate
+from api import templates_router
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+import uuid
 
 # =====================================================
 # Logging
@@ -64,6 +71,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(templates_router.router)
+
 
 # =====================================================
 # Schemas
@@ -74,7 +83,9 @@ class MedicalEvent(BaseModel):
     tenant_id: str
     patient_id: Optional[str] = None
     user_id: Optional[str] = None
+    user_role: Optional[str] = "doctor" # Default to doctor
     metadata: Optional[Dict[str, Any]] = None
+    webhook_url: Optional[str] = None
 
 
 class RAGQueryRequest(BaseModel):
@@ -127,7 +138,11 @@ async def health_check():
 # WEBHOOK principal
 # -----------------------------------------------
 @app.post("/webhook/medical-encounter", tags=["webhook"])
-async def process_encounter(event: MedicalEvent):
+async def process_encounter(
+    event: MedicalEvent,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db)
+):
     """
     Webhook principal — One-to-Many Report Factory.
     Aceita URL de áudio OU texto direto (transcription).
@@ -147,30 +162,65 @@ async def process_encounter(event: MedicalEvent):
             detail="Forneça 'audio_url' ou 'transcription' no payload."
         )
 
+
+
+    # Buscar templates ativos do banco
+    query = select(ReportTemplate).where(
+        ReportTemplate.tenant_id == event.tenant_id,
+        ReportTemplate.user_role == event.user_role,
+        ReportTemplate.is_active == True
+    )
+    result = await db.execute(query)
+    templates_db = result.scalars().all()
+    
     # Processar com o grafo
     factory = ReportFactoryGraph()
-    results = factory.process(
-        transcription=transcription,
-        tenant_id=event.tenant_id,
-        patient_info={"id": event.patient_id},
-    )
+    
+    # Preparar a lista de templates pro factory
+    templates_for_factory = [
+        {"name": t.name, "prompt_template": t.prompt_template}
+        for t in templates_db
+    ]
 
-    logger.info(f"[WEBHOOK] Encontro processado: {encounter_id}")
+    try:
+        results = await factory.aprocess(
+            transcription=transcription,
+            tenant_id=event.tenant_id,
+            patient_info={"id": event.patient_id},
+            templates=templates_for_factory
+        )
+    except Exception as e:
+        logger.error(f"[WEBHOOK] Erro processando grafo: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
-    return {
+    logger.info(f"[WEBHOOK] Encontro processado: {encounter_id} com {len(templates_for_factory)} relatórios.")
+
+    response_payload = {
         "encounter_id": encounter_id,
         "status": "success",
         "tenant_id": event.tenant_id,
         "pii_sanitization": results.get("pii_metrics", {}),
-        "outputs": {
-            "anamnese_exame_fisico": results.get("anamnesis_and_exam"),
-            "raciocinio_clinico": results.get("clinical_reasoning"),
-            "pedidos_e_encaminhamentos": results.get("orders_and_referrals"),
-            "orientacoes_paciente": results.get("patient_orientations"),
-            "carta_encaminhamento": results.get("referral_letter"),
-        },
+        "outputs": results,
         "rag_used": bool(results.get("retrieved_knowledge")),
     }
+
+    if event.webhook_url:
+        background_tasks.add_task(send_webhook_payload, event.webhook_url, response_payload)
+
+    return response_payload
+
+
+async def send_webhook_payload(url: str, payload: dict):
+    """
+    Função em background para enviar os resultados via POST para o Lovable/N8N ou integradores.
+    """
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(url, json=payload, timeout=30.0)
+            response.raise_for_status()
+            logger.info(f"[WEBHOOK] Payload enviado com sucesso para {url}")
+    except Exception as e:
+        logger.error(f"[WEBHOOK] Falha ao enviar para {url}: {e}")
 
 
 # -----------------------------------------------
@@ -180,7 +230,9 @@ async def process_encounter(event: MedicalEvent):
 async def transcribe_audio(
     file: UploadFile = File(...),
     tenant_id: str = Form(...),
+    user_role: str = Form("doctor"),
     generate_report: bool = Form(False),
+    db: AsyncSession = Depends(get_db)
 ):
     """
     Upload de arquivo de áudio para transcrição via Whisper.
@@ -198,17 +250,25 @@ async def transcribe_audio(
     result: Dict = {"transcription": transcription}
 
     if generate_report:
+        # Buscar templates do DB
+        query = select(ReportTemplate).where(
+            ReportTemplate.tenant_id == tenant_id,
+            ReportTemplate.user_role == user_role,
+            ReportTemplate.is_active == True
+        )
+        db_result = await db.execute(query)
+        templates_db = db_result.scalars().all()
+        
+        templates_for_factory = [
+            {"name": t.name, "prompt_template": t.prompt_template}
+            for t in templates_db
+        ]
+        
         factory = ReportFactoryGraph()
-        reports = factory.process(transcription, tenant_id)
-        result["reports"] = {
-            "anamnese_exame_fisico": reports.get("anamnesis_and_exam"),
-            "raciocinio_clinico": reports.get("clinical_reasoning"),
-            "pedidos_e_encaminhamentos": reports.get("orders_and_referrals"),
-            "orientacoes_paciente": reports.get("patient_orientations"),
-            "carta_encaminhamento": reports.get("referral_letter"),
-        }
+        reports = await factory.aprocess(transcription, tenant_id, templates=templates_for_factory)
+        result["reports"] = reports
         result["pii_metrics"] = reports.get("pii_metrics", {})
-
+        
     return result
 
 
@@ -280,7 +340,10 @@ async def sanitize_text(request: SanitizeRequest):
 # Geração de relatório a partir de texto
 # -----------------------------------------------
 @app.post("/api/v1/report/from-text", tags=["reports"])
-async def generate_report_from_text(event: MedicalEvent):
+async def generate_report_from_text(
+    event: MedicalEvent,
+    db: AsyncSession = Depends(get_db)
+):
     """
     Gera todos os relatórios clínicos a partir de texto de transcrição.
     Alternativa ao webhook para uso direto pelo frontend.
@@ -288,12 +351,31 @@ async def generate_report_from_text(event: MedicalEvent):
     if not event.transcription:
         raise HTTPException(status_code=422, detail="Campo 'transcription' é obrigatório.")
 
-    factory = ReportFactoryGraph()
-    results = factory.process(
-        transcription=event.transcription,
-        tenant_id=event.tenant_id,
-        patient_info={"id": event.patient_id},
+    # Buscar templates do DB
+    query = select(ReportTemplate).where(
+        ReportTemplate.tenant_id == event.tenant_id,
+        ReportTemplate.user_role == event.user_role,
+        ReportTemplate.is_active == True
     )
+    result = await db.execute(query)
+    templates_db = result.scalars().all()
+    
+    templates_for_factory = [
+        {"name": t.name, "prompt_template": t.prompt_template}
+        for t in templates_db
+    ]
+
+    factory = ReportFactoryGraph()
+    try:
+        results = await factory.aprocess(
+            transcription=event.transcription,
+            tenant_id=event.tenant_id,
+            patient_info={"id": event.patient_id},
+            templates=templates_for_factory
+        )
+    except Exception as e:
+        logger.error(f"Erro no ReportFactoryGraph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
     return {
         "encounter_id": str(uuid.uuid4()),
@@ -302,11 +384,5 @@ async def generate_report_from_text(event: MedicalEvent):
         "sanitized_text": results.get("sanitized_transcription"),
         "key_terms": results.get("key_terms"),
         "rag_context_used": bool(results.get("retrieved_knowledge")),
-        "reports": {
-            "anamnese_exame_fisico": results.get("anamnesis_and_exam"),
-            "raciocinio_clinico": results.get("clinical_reasoning"),
-            "pedidos_e_encaminhamentos": results.get("orders_and_referrals"),
-            "orientacoes_paciente": results.get("patient_orientations"),
-            "carta_encaminhamento": results.get("referral_letter"),
-        },
+        "reports": results
     }
